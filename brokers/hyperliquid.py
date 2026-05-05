@@ -51,6 +51,8 @@ class _WSStreamer:
         self._ws = None
         self._thread: threading.Thread | None = None
         self._running = False
+        # Used to wake the ping worker out of its sleep on close().
+        self._stop_event = threading.Event()
         # List of (subscription_dict, callback) tuples.
         self._subs: list[tuple[dict, Callable]] = []
 
@@ -66,6 +68,9 @@ class _WSStreamer:
 
     def close(self) -> None:
         self._running = False
+        # Wake the ping worker so it doesn't keep the process alive
+        # for up to a full ping interval after shutdown.
+        self._stop_event.set()
         if self._ws is not None:
             try:
                 self._ws.close()
@@ -96,9 +101,49 @@ class _WSStreamer:
 
     # -- internal ----------------------------------------------------
 
+    def _ping_worker(self) -> None:
+        """
+        Application-level keep-alive.
+
+        Hyperliquid expects a periodic JSON ping on its subscription
+        socket; without it the server (and any AWS/Cloudflare proxy in
+        between) will silently drop a connection that has been idle for
+        ~30-60 seconds.  We send `{"method": "ping"}` every 50 seconds
+        (matching the official SDK's WebsocketManager interval) —
+        Hyperliquid replies with `{"channel": "pong"}`, handled in
+        _on_message.
+
+        Uses Event.wait() rather than time.sleep so close() can wake it
+        immediately.
+        """
+        # Event.wait(timeout) returns True if the event is set during the
+        # wait; we use that as the exit condition so a clean close()
+        # interrupts a sleeping ping immediately.
+        while not self._stop_event.wait(50):
+            if not self._running:
+                break
+            ws = self._ws
+            try:
+                if (ws is not None and getattr(ws, 'sock', None)
+                        and getattr(ws.sock, 'connected', False)):
+                    logger.debug("Raw WS sending ping")
+                    ws.send(json.dumps({"method": "ping"}))
+            except Exception:
+                # The main run_forever loop will detect the dead socket
+                # and reconnect — no need to make noise here.
+                pass
+
     def _run_loop(self) -> None:
         """Connect; run_forever blocks; reconnect 2s after a disconnect."""
         import websocket  # local import — only needed when WS is enabled
+
+        # Spawn the JSON ping worker once.  It outlives any single
+        # WebSocketApp instance and keeps pinging whichever ws is current.
+        ping_thread = threading.Thread(
+            target=self._ping_worker, daemon=True, name="ws-ping"
+        )
+        ping_thread.start()
+
         while self._running:
             self._ws = websocket.WebSocketApp(
                 self._url,
@@ -108,7 +153,11 @@ class _WSStreamer:
                 on_close=self._on_close,
             )
             try:
-                self._ws.run_forever()
+                # Protocol-level ping (opcode 0x9) every 30s, with a 10s
+                # window for the pong before the lib calls the connection
+                # dead.  Defends against the network layer (Cloudflare /
+                # AWS load-balancers) closing idle TCP connections.
+                self._ws.run_forever(ping_interval=30, ping_timeout=10)
             except Exception as e:
                 logger.error(f"Raw WS run_forever crashed: {e}")
             if self._running:
@@ -128,11 +177,20 @@ class _WSStreamer:
                 logger.error(f"Failed to resend subscribe {sub_dict}: {e}")
 
     def _on_message(self, ws, msg) -> None:
+        # Hyperliquid sends a plain-text greeting on connect; not JSON.
+        if msg == "Websocket connection established.":
+            logger.debug("Raw WS greeting received")
+            return
         try:
             obj = json.loads(msg)
         except json.JSONDecodeError:
             return
         channel = obj.get('channel')
+        # Pong responses to our keep-alive pings have channel="pong";
+        # acknowledge and drop without dispatching.
+        if channel == "pong":
+            logger.debug("Raw WS received pong")
+            return
         data = obj.get('data') or {}
         for sub_dict, cb in self._subs:
             if sub_dict.get('type') != channel:
@@ -189,6 +247,13 @@ class Hyperliquid(Broker):
         # in live mode; used by _live_place_order to round order sizes so
         # Hyperliquid doesn't reject them with "Order has invalid size".
         self._sz_decimals: dict[str, int] = {}
+
+        # Optional shared market-data cache.  Callers (the live engine, the
+        # smoke test) may write `{symbol: {'mid': ..., 'price': ...}}` here
+        # before placing an order so _live_place_order can compute realized
+        # slippage against the expected mid.  Empty by default — slippage
+        # measurement just gets skipped if no entry exists.
+        self.market_data_cache: dict[str, dict] = {}
 
         # Raw WS streamer (replaces the SDK's broken WebsocketManager).
         # Created in init_client only when ws_enabled is True.
@@ -578,8 +643,9 @@ class Hyperliquid(Broker):
             )
 
         # Capture expected mid BEFORE submission so we can measure slippage
-        # against it once the fill price comes back.
-        cached = self.market_data_cache.get(symbol, {})
+        # against it once the fill price comes back.  The cache may not
+        # have an entry for this symbol — slippage just gets skipped then.
+        cached = getattr(self, "market_data_cache", {}).get(symbol, {})
         expected_mid = cached.get("mid") or cached.get("price")
 
         timer_key = f"order.place_{order_type}"

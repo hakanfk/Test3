@@ -123,9 +123,62 @@ def _record_trade(symbol: str, size: float, side: str):
 
 # --------------------------------------------------------------------- helpers
 
+def _make_l2_callback(broker: Hyperliquid, symbol: str):
+    """Return a WS callback that updates broker + dashboard caches on each L2 tick."""
+    def callback(msg):
+        try:
+            data = msg.get("data", {})
+            levels = data.get("levels", [])
+            if len(levels) < 2 or not levels[0] or not levels[1]:
+                return
+            # Hyperliquid L2 levels are dicts {"px": "...", "sz": "...", "n": int}.
+            bid = float(levels[0][0]["px"])
+            ask = float(levels[1][0]["px"])
+            mid = (bid + ask) / 2
+            now_iso = datetime.now().isoformat(timespec="seconds")
+
+            # Broker cache → drives slippage measurement in place_order.
+            broker.market_data_cache[symbol] = {"mid": mid, "price": mid}
+            # Dashboard state → drives the Market Data panel.
+            _state["market_data"][symbol] = {
+                "bid": bid, "ask": ask, "mid": mid, "price": mid,
+                "spread": ask - bid,
+                "source": "ws",
+                "timestamp": now_iso,
+            }
+        except (KeyError, IndexError, ValueError, TypeError):
+            # Malformed tick → ignore, next one will repair.
+            pass
+    return callback
+
+
 async def get_mid_price(broker: Hyperliquid, symbol: str) -> float:
-    """Top-of-book mid for sizing.  Also caches L2 into the dashboard state."""
-    l2 = await broker.get_l2_snapshot(symbol, depth=1)
+    """Top-of-book mid for sizing.
+
+    Prefers a fresh WS-cached value if present (< 5s old), otherwise
+    falls back to a synchronous HTTP L2 snapshot.
+
+    Records two metrics so we can later compare HTTP vs WS:
+      - price_lookup.ws    : near-instant cache hit
+      - price_lookup.http  : full HTTP round-trip
+    """
+    import time as _time
+    cached = broker.market_data_cache.get(symbol)
+    cached_dash = _state["market_data"].get(symbol)
+    if cached and cached_dash:
+        try:
+            ts = datetime.fromisoformat(cached_dash.get("timestamp", ""))
+            if (datetime.now() - ts).total_seconds() < 5:
+                t0 = _time.perf_counter()
+                mid = float(cached["mid"])
+                metrics.observe("price_lookup.ws", _time.perf_counter() - t0)
+                return mid
+        except ValueError:
+            pass
+
+    # WS cache missing or stale — fall back to HTTP.
+    with metrics.timer("price_lookup.http"):
+        l2 = await broker.get_l2_snapshot(symbol, depth=1)
     if not l2.get('bids') or not l2.get('asks'):
         raise RuntimeError(f"No L2 levels for {symbol}")
     bid = l2['bids'][0][0]
@@ -142,6 +195,9 @@ async def get_mid_price(broker: Hyperliquid, symbol: str) -> float:
         "source": "http",
         "timestamp": datetime.now().isoformat(timespec="seconds"),
     }
+    # Also push into the broker's cache so _live_place_order can compute
+    # realized slippage against this expected mid.
+    broker.market_data_cache[symbol] = {"mid": mid, "price": mid}
     return mid
 
 
@@ -267,6 +323,16 @@ def parse_args():
     p.add_argument('--interval', type=int, default=DEFAULT_INTERVAL_SECONDS,
                    help=f'Hold/wait seconds (default {DEFAULT_INTERVAL_SECONDS})')
     p.add_argument('--config', default='config/config.json')
+    p.add_argument('--ws', action='store_true',
+                   help='Force WebSocket streaming on for this run, '
+                        'overriding broker.ws_enabled in config.json. '
+                        'Subscribes to L2 for each symbol and routes '
+                        'mid-prices through the WS cache.')
+    p.add_argument('--no-ws', action='store_true',
+                   help='Force WebSocket OFF for this run, overriding '
+                        'broker.ws_enabled=true in config.  Use this to '
+                        'collect a clean HTTP-only baseline for A/B '
+                        'testing against --ws.')
     return p.parse_args()
 
 
@@ -299,10 +365,31 @@ async def main():
         testnet=not args.mainnet,
         rate_limit_per_second=broker_cfg.get('rate_limit_per_second', 10),
         mode='live',
+        # Resolve ws_enabled from CLI + config:
+        #   --no-ws        → forced off (clean HTTP baseline)
+        #   --ws           → forced on
+        #   neither flag   → inherit from broker.ws_enabled in config
+        ws_enabled=(False if args.no_ws else
+                    (args.ws or broker_cfg.get('ws_enabled', False))),
     )
 
     try:
         await broker.init_client()
+
+        # If WS is enabled, subscribe to L2 for every symbol we'll trade
+        # so the broker's market_data_cache is populated by streaming mid
+        # prices.  Without subscriptions the WS would just sit idle.
+        if broker._ws_enabled:
+            for sym in args.symbols:
+                broker.subscribe_l2(sym, _make_l2_callback(broker, sym))
+            # Give the WS ~2 seconds to receive at least one update per
+            # symbol before the first sizing call.  Falls back to HTTP
+            # mid if no WS message has arrived yet.
+            logger.info(
+                f"WebSocket enabled — subscribed to L2 for {args.symbols}, "
+                f"waiting 2s for first updates..."
+            )
+            await asyncio.sleep(2)
 
         starting_balance = await broker.get_balance()
         logger.info(

@@ -306,6 +306,11 @@ class LiveTradingEngine:
                         cache['spread'] = ask - bid
                         cache['timestamp'] = now
                         cache['source'] = 'http'
+                        # Mirror into the broker's cache so place_order
+                        # can compute realized slippage.
+                        self.broker.market_data_cache[inst] = {
+                            'mid': mid, 'price': mid
+                        }
                 except Exception as e:
                     logger.error(f"L2 HTTP fallback failed for {inst}: {e}")
 
@@ -347,6 +352,9 @@ class LiveTradingEngine:
             cache['spread'] = ask - bid
             cache['timestamp'] = datetime.now()
             cache['source'] = 'ws'
+            # Mirror into the broker's cache so place_order can compute
+            # realized slippage against this expected mid.
+            self.broker.market_data_cache[coin] = {'mid': mid, 'price': mid}
         except Exception as e:
             logger.error(f"L2 WS callback error: {e}")
 
